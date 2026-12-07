@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 18
+ADDON_PROTOCOL_VERSION = 19
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -1368,6 +1368,93 @@ def _script_context():
         return
     with bpy.context.temp_override(**override):
         yield
+
+
+#region API lookup helpers
+
+def _api_rank_matches(entries, query):
+    """Rank API entries ({"name", "label", "description"}) against a free-text query.
+
+    Every word of the query has to hit somewhere. A hit in the identifier beats
+    a hit in the label, which beats a hit in the description, and an identifier
+    that equals the word (ignoring case and underscores) beats a partial one.
+    Returns the matching entries, best first; ties keep their input order.
+    """
+    words = [w for w in query.lower().split() if w]
+    scored = []
+    for index, entry in enumerate(entries if words else []):
+        name = entry["name"].lower()
+        short = name.rsplit(".", 1)[-1]
+        label = (entry.get("label") or "").lower()
+        description = (entry.get("description") or "").lower()
+        total = 0
+        for word in words:
+            if short == word or short.replace("_", "") == word.replace("_", ""):
+                total += 100
+            elif short.startswith(word):
+                total += 70
+            elif word in short:
+                total += 50
+            elif word in name:
+                total += 45
+            elif word in label:
+                total += 40
+            elif word in description:
+                total += 20
+            else:
+                total = 0
+                break
+        if total:
+            scored.append((-total, index, entry))
+    scored.sort(key=lambda item: item[:2])
+    return [entry for _score, _index, entry in scored]
+
+
+def _api_manual_url(rna_id):
+    """The manual page for an RNA path such as "bpy.types.BevelModifier", or None.
+
+    Same lookup as Blender's own "View Manual": the first pattern of the
+    registered manual maps that matches the lowercased path wins.
+    """
+    from fnmatch import fnmatchcase
+    rna_id = rna_id.lower()
+    for prefix, mapping in bpy.utils.manual_map():
+        for pattern, suffix in mapping:
+            literal = re.match(r"[^?*\[]*", pattern).group()
+            if rna_id.startswith(literal) and fnmatchcase(rna_id, pattern):
+                return prefix + suffix
+    return None
+
+
+def _api_entries():
+    """Every operator, type and property of the running Blender, as rank entries."""
+    entries = []
+    for category in dir(bpy.ops):
+        if category.startswith("_"):
+            continue
+        group = getattr(bpy.ops, category)
+        for op_name in dir(group):
+            if op_name.startswith("_"):
+                continue
+            try:
+                rna = getattr(group, op_name).get_rna_type()
+            except Exception:
+                continue
+            entries.append({"kind": "operator", "name": f"bpy.ops.{category}.{op_name}",
+                            "label": rna.name, "description": rna.description})
+    for type_name in dir(bpy.types):
+        rna = getattr(getattr(bpy.types, type_name, None), "bl_rna", None)
+        if rna is None:
+            continue
+        entries.append({"kind": "type", "name": f"bpy.types.{type_name}",
+                        "label": rna.name, "description": rna.description})
+        for prop in rna.properties:
+            if prop.identifier != "rna_type":
+                entries.append({"kind": "property", "name": f"bpy.types.{type_name}.{prop.identifier}",
+                                "label": prop.name, "description": prop.description})
+    return entries
+
+#endregion
 
 
 class BlenderMCPServer:
@@ -2809,7 +2896,44 @@ class BlenderMCPServer:
             except Exception:
                 pass
 
-    def bpy_api_lookup(self, query):
+    def bpy_api_lookup(self, query, limit=10, offset=0):
+        """Look an API name up in this Blender's RNA, or search it for a free-text term.
+
+        An exact name answers with its schema (see _bpy_api_exact) plus the manual
+        page for it. Anything else, or a name that does not exist, answers with a
+        ranked page of matching operators, types and properties.
+        """
+        query = (query or "").strip()
+        limit = max(1, min(int(limit), 50))
+        offset = max(0, int(offset))
+        exact = self._bpy_api_exact(query) if query and " " not in query else None
+        if exact is not None and "error" not in exact:
+            kind = exact["kind"]
+            if kind == "operator":
+                rna_id = exact["idname"]
+            elif kind == "type":
+                rna_id = f"bpy.types.{exact['bl_idname']}"
+            else:
+                rna_id = f"bpy.types.{exact['owner_type']}.{exact['identifier']}"
+            exact["manual_url"] = _api_manual_url(rna_id)
+            return exact
+        entries = _api_entries()
+        matches = _api_rank_matches(entries, query)
+        reply = {"kind": "search", "query": query, "offset": offset}
+        if not matches and query:
+            # A misspelt name: offer the closest operators and types.
+            from difflib import get_close_matches
+            by_name = {e["name"].lower(): e for e in entries if e["kind"] != "property"}
+            matches = [by_name[n] for n in get_close_matches(query.lower(), by_name, n=50, cutoff=0.6)]
+            reply["nearest"] = True
+        reply["total"] = len(matches)
+        reply["matches"] = [
+            {"kind": m["kind"], "name": m["name"], "description": m["description"][:160]}
+            for m in matches[offset:offset + limit]
+        ]
+        return reply
+
+    def _bpy_api_exact(self, query):
         """Structured RNA reference lookup: types, properties, functions, operators.
 
         Accepts things like:
@@ -2847,13 +2971,19 @@ class BlenderMCPServer:
                 for prop in rna.properties
                 if prop.identifier != "rna_type"
             ]
-            return {
+            result = {
                 "kind": "operator",
                 "idname": f"bpy.ops.{category}.{op_name}",
                 "label": rna.name,
                 "description": rna.description,
                 "parameters": parameters,
             }
+            try:
+                # Whether the operator can run in the current context, e.g. in Object Mode.
+                result["poll"] = bool(op.poll())
+            except Exception:
+                pass
+            return result
 
         parts = [p for p in q.split(".") if p and p != "types"]
         if not parts:
