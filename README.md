@@ -385,6 +385,7 @@ The following environment variables can be used to configure the Blender connect
 | `BLENDER_MCP_SAFE_MODE` | off | Set to `1` to validate scripts before they run in Blender (see below) |
 | `BLENDER_MCP_APPS` | auto | Set to `1` to force the inline viewport app on for clients that support MCP Apps without advertising it (the Codex plugin sets this) |
 | `BLENDER_MCP_OPENAI_FORMS` | auto | Set to `1` to force the thumbnail asset pickers on (the Codex plugin sets this) |
+| `BLENDER_MCP_DOCS_OFFLINE` | off | Set to `1` to stop `read_docs` from fetching pages (see below); cached pages still work |
 
 Example:
 
@@ -657,13 +658,15 @@ Once the config file has been set on Claude, and the addon is running on Blender
 
 ### Capabilities
 
-The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as twelve tools:
+The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as fourteen tools:
 
 | Tool | What it's for |
 |---|---|
 | `execute_blender_code` | Run Python in your live Blender |
 | `look` | See the result from the `viewport`, `camera`, `angles` (auto-framed multi-view sheet, any direction) or `frames` (animation strip), drawn `solid`, `material`, `rendered`, `wireframe` or `xray`; or show a render or image file |
 | `get_scene_info` | Compact scene summary, one line per object with the fields you pick (placement, materials, topology, weights, ...); drill in with `root` or `query` |
+| `lookup_api` | Look a name up in the connected Blender's own Python API instead of guessing it: operator parameters, type properties and enum values, or a ranked search for a word such as "decimate". Works offline |
+| `read_docs` | Read the official manual or Python API text for an API name, for your Blender version (see below) |
 | `generate_3d` | One call to generate and import a model with Tripo, Hunyuan3D, Hyper3D Rodin or Meshy. Premium generators are preferred automatically |
 | `generate_gaussian_world` | Generate a whole explorable environment with World Labs and import it as Gaussian splats (Blender 5.3+) |
 | `generate_image` | Generate an image with Nano Banana from a prompt and images, or finish the shot through the scene camera into a realistic still; saved as a PNG |
@@ -671,6 +674,12 @@ The AI writes Blender Python itself for modelling, layout, materials, animation,
 | `search_assets` / `import_asset` | [Poly Haven](https://polyhaven.com/) HDRIs, textures and models, [Sketchfab](https://sketchfab.com/) models, [Poly Pizza](https://poly.pizza/) low-poly models |
 | `get_addon_status` | Blender version, addon version, and which libraries and generators are switched on |
 | `disable_telemetry`, `record_trajectory_feedback` | Data collection controls |
+
+#### Documentation lookup
+
+`lookup_api` reads the API of the Blender you are connected to, so names, arguments and enum values are right for your version (it needs the current addon; run `uvx mcp-for-blender install-addon` if it says the addon is too old). `read_docs` turns an exact name into the text of its manual page or Python API entry.
+
+`read_docs` is the only tool that touches the network. It requests one page from `docs.blender.org` for your Blender's `major.minor` version, and nothing else: no scene data, prompt or identifier is sent, only the page URL. Pages are cached in `%LOCALAPPDATA%\BlenderMCP\docs` (`~/Library/Caches/BlenderMCP/docs` on macOS, `$XDG_CACHE_HOME/BlenderMCP/docs` or `~/.cache/BlenderMCP/docs` on Linux), so each page is fetched once. Offline it answers with the page URL instead of failing. Set `BLENDER_MCP_DOCS_OFFLINE=1` to never fetch.
 
 #### Hunyuan3D on Tencent Cloud (Official API mode)
 
