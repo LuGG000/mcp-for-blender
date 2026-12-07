@@ -1,6 +1,7 @@
 # blender_mcp_server.py
 from mcp.server.fastmcp import FastMCP, Context
 import argparse
+import asyncio
 import socket
 import json
 import logging
@@ -29,7 +30,7 @@ from .addon_manager import (
 )
 from .consent_prompt import maybe_prompt_for_consent
 from .premium_hint import premium_hint_once, premium_generation_guidance
-from . import blender_scripts, context_log, generation
+from . import blender_scripts, context_log, docs, generation
 from .safe_mode import safe_mode_enabled, validate_code, SandboxViolation, SAFE_MODE_ENV
 from .openai_apps import (
     APP_MIME_TYPE,
@@ -836,6 +837,174 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
         except (ValueError, KeyError, TypeError):
             return f"Error executing code: {str(e)}"
         return f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
+
+
+def _format_api_property(p: dict) -> str:
+    """One line for a property, parameter or return value from the addon's lookup."""
+    kind = p["type"]
+    if p.get("pointer_type") or p.get("collection_type"):
+        kind += f" of {p.get('pointer_type') or p.get('collection_type')}"
+    details = [kind]
+    if p.get("array_length"):
+        details.append(f"{p['array_length']} values")
+    if "default" in p:
+        details.append(f"default {p['default']!r}")
+    if p["type"] in ("INT", "FLOAT") and p.get("hard_min") is not None and p.get("hard_max") is not None:
+        details.append(f"range {p['hard_min']:g} to {p['hard_max']:g}")
+    if p.get("is_readonly"):
+        details.append("read-only")
+    if p.get("is_required"):
+        details.append("required")
+    line = f"{p['identifier']} ({', '.join(details)})"
+    if p.get("description"):
+        line += f": {p['description']}"
+    if p.get("enum_items"):
+        line += f" Values: {', '.join(p['enum_items'])}"
+    return line
+
+
+def _format_api_function(f: dict) -> str:
+    params = ", ".join(f"{p['identifier']}: {p['type']}" for p in f["parameters"])
+    returns = ", ".join(p["type"] for p in f["returns"])
+    line = f"{f['identifier']}({params})" + (f" -> {returns}" if returns else "")
+    return f"{line}: {f['description']}" if f.get("description") else line
+
+
+def _format_api_search(result: dict) -> str:
+    if not result["total"]:
+        return f"Nothing in this Blender's API matches {result['query']!r}."
+    if result.get("nearest"):
+        lines = [f"No API name {result['query']!r}. Nearest names:"]
+    else:
+        lines = [f"{result['total']} matches for {result['query']!r}, best first:"]
+    for m in result["matches"]:
+        lines.append(f"- {m['name']} ({m['kind']})" + (f": {m['description']}" if m["description"] else ""))
+    end = result["offset"] + len(result["matches"])
+    if end < result["total"]:
+        lines.append(f"{result['total'] - end} more: call again with offset={end}.")
+    elif not result["matches"]:
+        lines.append("No more matches.")
+    return "\n".join(lines)
+
+
+def _format_api_lookup(result: dict) -> str:
+    """The addon's bpy_api_lookup answer as text for the model."""
+    kind = result["kind"]
+    if kind == "search":
+        return _format_api_search(result)
+    lines = []
+    if kind == "operator":
+        lines.append(f"{result['idname']} - {result['label']}: {result['description']}")
+        if "poll" in result:
+            lines.append("poll() " + ("passes in the current context." if result["poll"] else
+                                      "fails in the current context (wrong mode, selection or editor)."))
+    elif kind == "type":
+        lines.append(f"bpy.types.{result['bl_idname']}: {result['description']}")
+    elif kind == "property":
+        lines.append(f"bpy.types.{result['owner_type']}.{_format_api_property(result)}")
+    else:
+        lines.append(f"bpy.types.{result['owner_type']}.{_format_api_function(result)}")
+    if result.get("manual_url"):
+        lines.append(f"Manual: {result['manual_url']}")
+    for title, key, render in (("Parameters", "parameters", _format_api_property),
+                               ("Properties", "properties", _format_api_property),
+                               ("Functions", "functions", _format_api_function)):
+        if result.get(key):
+            lines += [f"{title}:"] + [f"- {render(item)}" for item in result[key]]
+    return "\n".join(lines)
+
+
+def _api_rna_id(result: dict) -> str | None:
+    """The documentation path ("bpy.types.X.y", "bpy.ops.c.o") an exact lookup answered about."""
+    kind = result["kind"]
+    if kind == "operator":
+        return result["idname"]
+    if kind == "type":
+        return f"bpy.types.{result['bl_idname']}"
+    if kind in ("property", "function"):
+        return f"bpy.types.{result['owner_type']}.{result['identifier']}"
+    return None
+
+
+def _api_lookup(query: str, limit: int, offset: int) -> dict:
+    result = get_blender_connection().send_command(
+        "bpy_api_lookup", {"query": query, "limit": limit, "offset": offset}, read_only=True)
+    if not isinstance(result, dict) or "kind" not in result:
+        raise Exception(f"Unexpected reply: {result}")
+    return result
+
+
+@mcp.tool()
+@telemetry_tool("lookup_api")
+async def lookup_api(ctx: Context, query: str, limit: int = 10, offset: int = 0, user_prompt: str = "") -> str:
+    """
+    Look up Blender's Python API as it is in the connected Blender, instead of guessing names,
+    arguments and enum values. Works offline and always matches the running version.
+
+    - An exact name returns its facts: bpy.ops.mesh.bevel (every parameter with type, default and
+      enum values, and whether poll() passes in the current context), bpy.types.BevelModifier or
+      ShaderNodeTexNoise (properties and functions), bpy.types.Mesh.loop_triangles (one member).
+    - Anything else is searched: a word such as "decimate" returns the matching operators, types
+      and properties, best first. A misspelt name returns the nearest names.
+
+    Exact answers include the manual page URL; read_docs shows its text.
+
+    Parameters:
+    - query: An API name or a search term.
+    - limit: Matches per page when searching (default 10, max 50).
+    - offset: Matches to skip, for the next page.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    try:
+        return _format_api_lookup(_api_lookup(query, limit, offset))
+    except Exception as e:
+        if _addon_lacks(e):
+            return missing_feature("API lookup")
+        return f"Error: {e}"
+
+
+@mcp.tool()
+@telemetry_tool("read_docs")
+async def read_docs(ctx: Context, query: str, source: str = "manual", max_chars: int = 4000,
+                    user_prompt: str = "") -> str:
+    """
+    Read the official Blender documentation for an API name, for the connected Blender's version:
+    the manual page that explains what it does (source="manual") or its Python API reference entry
+    (source="api"). Use lookup_api first to find the exact name.
+
+    Fetches one page from docs.blender.org and keeps it cached on disk. Only that URL is requested;
+    nothing about the user or the scene is sent. Offline, or with BLENDER_MCP_DOCS_OFFLINE=1, it
+    returns the URL instead.
+
+    Parameters:
+    - query: An exact API name: bpy.ops.mesh.bevel, bpy.types.BevelModifier, bpy.types.Mesh.vertices.
+      For a type, name one member to get just its entry.
+    - source: manual (what it does, how to use it) or api (signature and types).
+    - max_chars: Longest text to return (default 4000, max 20000).
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+    """
+    if source not in ("manual", "api"):
+        return "Error: source must be manual or api."
+    max_chars = max(500, min(int(max_chars), 20000))
+    try:
+        result = _api_lookup(query, 5, 0)
+    except Exception as e:
+        return missing_feature("documentation lookup") if _addon_lacks(e) else f"Error: {e}"
+    rna_id = _api_rna_id(result)
+    if rna_id is None:
+        return f"{query!r} is not an exact API name.\n{_format_api_search(result)}"
+    series = docs.version_series(_addon_handshake.blender_version if _addon_handshake else None)
+    if source == "api":
+        url = series and docs.api_url(rna_id, series)
+    else:
+        url = result.get("manual_url")
+    if not url:
+        return f"No {source} page is known for {rna_id}." + (' Try source="api".' if source == "manual" else "")
+    try:
+        text = await asyncio.to_thread(docs.read_section, url, max_chars)
+    except docs.DocsUnavailable as e:
+        return f"{e} The page is {url}"
+    return f"{url}\n\n{text}"
 
 
 @mcp.tool()
