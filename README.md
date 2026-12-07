@@ -176,6 +176,7 @@ The addon starts its server when Blender opens. To check, press `N` in the 3D vi
   - [Starting the Connection](#starting-the-connection)
   - [Using with Claude](#using-with-claude)
   - [Capabilities](#capabilities)
+  - [Snapshots Before Scripts](#snapshots-before-scripts)
   - [Example Commands](#example-commands)
 - [Persistent API Credentials](#persistent-api-credentials)
 - [Troubleshooting](#troubleshooting)
@@ -657,11 +658,12 @@ Once the config file has been set on Claude, and the addon is running on Blender
 
 ### Capabilities
 
-The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as twelve tools:
+The AI writes Blender Python itself for modelling, layout, materials, animation, rigging and retopology. The MCP adds what Python can't do on its own, as thirteen tools:
 
 | Tool | What it's for |
 |---|---|
 | `execute_blender_code` | Run Python in your live Blender |
+| `snapshots` | List and restore the copies of your file saved before each script, to roll a bad script back ([details](#snapshots-before-scripts)) |
 | `look` | See the result from the `viewport`, `camera`, `angles` (auto-framed multi-view sheet, any direction) or `frames` (animation strip), drawn `solid`, `material`, `rendered`, `wireframe` or `xray`; or show a render or image file |
 | `get_scene_info` | Compact scene summary, one line per object with the fields you pick (placement, materials, topology, weights, ...); drill in with `root` or `query` |
 | `generate_3d` | One call to generate and import a model with Tripo, Hunyuan3D, Hyper3D Rodin or Meshy. Premium generators are preferred automatically |
@@ -805,6 +807,18 @@ is written onto each imported root object as the custom property `polypizza_attr
 (alongside `polypizza_id` and `polypizza_licence`), so it is saved into your `.blend` and
 survives the session. Filter with `licence="CC0"` if you would rather use models that need
 no credit.
+
+### Snapshots Before Scripts
+
+A script that goes wrong can wreck the scene, and Blender's undo does not reach back across script runs. Turn on **Snapshot Before Each Script** in Preferences → Add-ons → MCP for Blender → Snapshots (off by default), and the addon saves a copy of the open `.blend` right before every script `execute_blender_code` runs. It needs the current addon: update it with `uvx mcp-for-blender install-addon`.
+
+- **What is saved:** the file as it was before the script, plus a small `.json` next to it with the time, the original file path and the start of the script. A file that was never saved works too (its snapshots go in an `untitled` folder).
+- **Where:** one folder per `.blend` file inside **Snapshot Folder**, by default `blender_mcp_snapshots` in your system temp directory. Names are UTC timestamps, so they sort by time. **Snapshots to Keep** (default 10) is per file; older ones are deleted after each save.
+- **Rolling back:** ask the AI to list or restore a snapshot (the `snapshots` tool). By default it restores the newest, which undoes the latest script; an older id also undoes every script since. Restoring loads the snapshot into your open Blender and keeps the connection running.
+- **Your original file stays untouched.** Blender ties a session to the file it loaded, so after a restore the snapshot file is the open file and the original path is not. Use **File → Save As** to continue from it, or ask for the restore with `overwrite_original`, which saves the restored state over the original file and puts you back on it.
+- **If the snapshot cannot be saved** (folder not writable, disk full), the script does not run and the error says why, since you asked for the safety net.
+
+The cost is one file save before every script, which takes noticeable time on large files, and the snapshots take disk space (`Snapshots to Keep` times the file size, per file). Snapshots are only taken for scripts run through `execute_blender_code`, not for imports, generations or edits you make yourself. Restoring reloads the file, so the undo history and anything unsaved since the snapshot are lost; linked libraries are saved as references, not copied.
 
 ### Example Commands
 
