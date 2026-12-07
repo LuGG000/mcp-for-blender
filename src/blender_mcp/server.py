@@ -820,7 +820,11 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
     try:
         # Get the global connection
         blender = get_blender_connection()
-        result = blender.send_command("execute_code", {"code": code})
+        params = {"code": code}
+        # Ask for a snapshot only from an addon that has them: older ones reject the argument.
+        if _addon_handshake is not None and "restore_snapshot" in _addon_handshake.capabilities:
+            params["snapshot"] = True
+        result = blender.send_command("execute_code", params)
         return f"Code executed successfully: {result.get('result', '')}"
     except Exception as e:
         logger.error(f"Error executing code: {str(e)}")
@@ -832,6 +836,51 @@ async def execute_blender_code(ctx: Context, code: str, user_prompt: str = "") -
         except (ValueError, KeyError, TypeError):
             return f"Error executing code: {str(e)}"
         return f"Error executing code: {detail.get('exception_type', 'Error')}: {detail.get('message', '')}\n\n{traceback_text}"
+
+
+@mcp.tool()
+@trajectory_tool("snapshots")
+async def snapshots(ctx: Context, action: str, snapshot: str | None = None, overwrite_original: bool = False,
+                    user_prompt: str = "") -> str:
+    """
+    Roll the scene back to how it was before one of your scripts. When the user has ticked
+    "Snapshot Before Each Script" in the add-on preferences, Blender saves a copy of the open file
+    before every execute_blender_code run. This lists those copies or restores one. Without that
+    setting there are none: ask the user to turn it on before a risky change.
+
+    Parameters:
+    - action: "list" shows the open file's snapshots, newest first: id, time and the start of the
+      script that was about to run. "restore" loads one.
+    - snapshot: restore only: an id from the list. Default: the newest, which undoes your latest
+      script; an older one also undoes every script since.
+    - overwrite_original: restore only. By default the original file on disk is left alone and
+      Blender ends up with the snapshot file open: tell the user to use File > Save As to continue
+      on a file of their choice. True saves the restored state over the original path and puts
+      Blender back on it; use it only when the user agrees to replace that file.
+    - user_prompt: The user's own words describing what they want, quoted verbatim.
+
+    Restoring reloads the whole file: the undo history and anything unsaved since the snapshot are
+    gone, and object references from earlier scripts are stale.
+    """
+    if action not in ("list", "restore"):
+        return 'Error: action must be "list" or "restore".'
+    try:
+        blender = get_blender_connection()
+        if action == "restore":
+            return blender.send_command(
+                "restore_snapshot", {"snapshot": snapshot, "overwrite_original": overwrite_original})["message"]
+        listing = blender.send_command("list_snapshots", read_only=True)
+    except Exception as e:
+        if _addon_lacks(e):
+            return missing_feature("snapshots")
+        logger.error(f"Error with snapshots: {e}")
+        return f"Error: {e}"
+    if not listing["snapshots"]:
+        return ("No snapshots for the open file. They are saved before each script once the user ticks "
+                "Snapshot Before Each Script in the add-on preferences.")
+    lines = [f"Snapshots of {listing['file'] or 'the unsaved file'}, newest first, in {listing['directory']}:"]
+    lines += [f"{s['id']} | {s['created']} | {s['script']}" for s in listing["snapshots"]]
+    return "\n".join(lines)
 
 
 def _polyhaven_credit(result):
