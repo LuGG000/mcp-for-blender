@@ -14,14 +14,17 @@ import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 logger = logging.getLogger("BlenderMCPServer")
 
 DOCS_OFFLINE_ENV = "BLENDER_MCP_DOCS_OFFLINE"
-API_BASE = "https://docs.blender.org/api"
+DOCS_HOST = "docs.blender.org"
+API_BASE = f"https://{DOCS_HOST}/api"
 FETCH_TIMEOUT = 15.0
+MAX_REDIRECTS = 3
 # Pages are 0.3-0.8 MB; anything far beyond that is not a docs page.
 MAX_PAGE_BYTES = 5_000_000
 
@@ -54,7 +57,7 @@ def api_url(rna_id: str, series: str) -> str | None:
 
 def manual_url(path: str, series: str) -> str:
     """A manual page given as a path such as "modeling/modifiers/generate/decimate.html"."""
-    return f"https://docs.blender.org/manual/en/{series}/{path.lstrip('/')}"
+    return f"https://{DOCS_HOST}/manual/en/{series}/{path.lstrip('/')}"
 
 
 def cache_dir() -> Path:
@@ -72,8 +75,27 @@ def cache_key(url: str) -> str:
     return hashlib.sha256(url.split("#", 1)[0].encode()).hexdigest() + ".html.gz"
 
 
+def _require_docs_host(url: str) -> None:
+    """Blender's manual map can hold URLs of other add-ons; those are named, never requested."""
+    parts = urlsplit(url)
+    if parts.scheme != "https" or parts.hostname != DOCS_HOST:
+        raise DocsUnavailable(f"Only pages on {DOCS_HOST} are fetched, and this one is elsewhere.")
+
+
+def _get(url: str) -> httpx.Response:
+    """GET a page, following redirects only while they stay on docs.blender.org."""
+    for _ in range(MAX_REDIRECTS + 1):
+        _require_docs_host(url)
+        response = httpx.get(url, timeout=FETCH_TIMEOUT, follow_redirects=False)
+        if not response.is_redirect:
+            return response
+        url = urljoin(url, response.headers.get("location", ""))
+    raise DocsUnavailable(f"{DOCS_HOST} redirected too often.")
+
+
 def fetch_page(url: str) -> str:
     """The HTML of a docs page, from the cache or, unless switched off, from docs.blender.org."""
+    _require_docs_host(url)
     path = cache_dir() / cache_key(url)
     try:
         return gzip.decompress(path.read_bytes()).decode("utf-8")
@@ -83,7 +105,7 @@ def fetch_page(url: str) -> str:
         raise DocsUnavailable(f"{DOCS_OFFLINE_ENV} is set and this page is not cached.")
     page_url = url.split("#", 1)[0]
     try:
-        response = httpx.get(page_url, timeout=FETCH_TIMEOUT, follow_redirects=True)
+        response = _get(page_url)
     except httpx.HTTPError as e:
         raise DocsUnavailable(f"Could not reach docs.blender.org ({type(e).__name__}); the computer may be offline.")
     if response.status_code == 404:

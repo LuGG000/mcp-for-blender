@@ -225,6 +225,37 @@ def test_read_docs_off_switch_never_requests(monkeypatch, cached):
     assert docs.DOCS_OFFLINE_ENV in text and DECIMATE["manual_url"] in text and cached == []
 
 
+def test_read_docs_never_requests_another_host(monkeypatch, cached):
+    elsewhere = dict(DECIMATE, manual_url="https://example.com/addon/manual.html#decimate")
+    _connect(monkeypatch, elsewhere)
+    text = _read(query="bpy.types.DecimateModifier")
+    assert "docs.blender.org" in text and elsewhere["manual_url"] in text and cached == []
+
+
+def test_a_redirect_to_another_host_is_not_followed(monkeypatch, cached):
+    def redirect(url, **kwargs):
+        cached.append(url)
+        return httpx.Response(302, headers={"location": "https://example.com/"}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(docs.httpx, "get", redirect)
+    _connect(monkeypatch, DECIMATE)
+    text = _read(query="bpy.types.DecimateModifier")
+    assert "docs.blender.org" in text and len(cached) == 1
+
+
+def test_a_redirect_within_the_docs_host_is_followed(monkeypatch, cached):
+    def get(url, **kwargs):
+        cached.append(url)
+        if len(cached) == 1:
+            return httpx.Response(301, headers={"location": "/manual/en/latest/x.html"}, request=httpx.Request("GET", url))
+        return httpx.Response(200, text=PAGE, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(docs.httpx, "get", get)
+    _connect(monkeypatch, DECIMATE)
+    text = _read(query="bpy.types.DecimateModifier")
+    assert "Reduce the face count." in text and cached[1] == "https://docs.blender.org/manual/en/latest/x.html"
+
+
 def test_read_docs_wants_an_exact_name(monkeypatch, cached):
     _connect(monkeypatch, SEARCH)
     text = _read(query="decimate")
