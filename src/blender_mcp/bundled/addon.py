@@ -23,7 +23,7 @@ import zipfile
 import zlib
 from bpy.props import IntProperty, BoolProperty
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib, hmac, base64
 import os.path as osp
 from collections import deque
@@ -49,7 +49,7 @@ ADDON_NAME = bl_info["name"]
 ADDON_VERSION = tuple(bl_info["version"])
 
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 19
+ADDON_PROTOCOL_VERSION = 20
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -1457,6 +1457,155 @@ def _api_entries():
 #endregion
 
 
+#region Snapshots before scripts
+
+# With "Snapshot Before Each Script" on, a copy of the open file is saved before
+# the MCP server runs a script, so the state before it can be restored. One
+# folder per source file, one <timestamp>-<counter>.blend per script, each with
+# a .json sidecar describing it.
+SNAPSHOT_FOLDER = "blender_mcp_snapshots"
+SNAPSHOT_KEEP_DEFAULT = 10
+SNAPSHOT_SCRIPT_PREVIEW = 160
+
+
+def _snapshot_root(directory):
+    """The folder holding every file's snapshot folder; empty means the system temp directory."""
+    directory = (directory or "").strip()
+    if directory:
+        return os.path.abspath(os.path.expanduser(directory))
+    return os.path.join(tempfile.gettempdir(), SNAPSHOT_FOLDER)
+
+
+def _snapshot_inside(root, path):
+    try:
+        return os.path.commonpath([os.path.normcase(root), os.path.normcase(path)]) == os.path.normcase(root)
+    except ValueError:  # another drive
+        return False
+
+
+def _snapshot_sidecar(path):
+    return os.path.splitext(path)[0] + ".json"
+
+
+def _read_snapshot_meta(path):
+    """What the sidecar of the snapshot at `path` says, or {} if it is missing or unreadable."""
+    try:
+        with open(_snapshot_sidecar(path), encoding="utf-8") as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def _snapshot_location(root, filepath):
+    """The folder the open file's snapshots go in, and the file they are copies of.
+
+    A session that restored a snapshot has the snapshot itself open, so its
+    folder and original come from that snapshot rather than from its name.
+    """
+    if not filepath:
+        return os.path.join(root, "untitled"), None
+    filepath = os.path.abspath(filepath)
+    meta = _read_snapshot_meta(filepath) if _snapshot_inside(root, filepath) else {}
+    if meta:
+        return os.path.dirname(filepath), meta.get("source")
+    stem = re.sub(r"[^\w.-]+", "_", os.path.splitext(os.path.basename(filepath))[0])
+    digest = hashlib.sha256(os.path.normcase(filepath).encode("utf-8")).hexdigest()[:8]
+    return os.path.join(root, f"{stem}-{digest}"), filepath
+
+
+def _snapshot_ids(folder):
+    """Snapshot ids in `folder`, newest first. They are UTC timestamps, so they sort by time."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    return sorted((name[:-len(".blend")] for name in names if name.endswith(".blend")), reverse=True)
+
+
+def _new_snapshot_id(now, taken):
+    """A timestamp id; the counter keeps scripts that run within one second apart and in order.
+
+    It continues after the highest one in `taken`, so pruning the older snapshots
+    of that second cannot make it start over and sort before the newer ones.
+    """
+    prefix = now.strftime("%Y%m%d-%H%M%S") + "-"
+    counters = [int(i[len(prefix):]) for i in taken if i.startswith(prefix) and i[len(prefix):].isdigit()]
+    return f"{prefix}{max(counters, default=0) + 1:03d}"
+
+
+def _snapshot_script_preview(code):
+    """The start of the script on one line, to recognise the snapshot by."""
+    preview = " ".join(code.split())
+    if len(preview) > SNAPSHOT_SCRIPT_PREVIEW:
+        preview = preview[:SNAPSHOT_SCRIPT_PREVIEW - 3] + "..."
+    return preview
+
+
+def _snapshot_entries(folder):
+    """The snapshots in `folder`, newest first, as their sidecars describe them."""
+    entries = []
+    for snapshot_id in _snapshot_ids(folder):
+        path = os.path.join(folder, snapshot_id + ".blend")
+        meta = _read_snapshot_meta(path)
+        entries.append({
+            "id": snapshot_id,
+            "created": meta.get("created"),
+            "source": meta.get("source"),
+            "script": meta.get("script"),
+            "path": path,
+        })
+    return entries
+
+
+def _prune_snapshots(folder, keep, protect=None):
+    """Delete all but the `keep` newest snapshots, never the file that is open (`protect`)."""
+    for snapshot_id in _snapshot_ids(folder)[keep:]:
+        path = os.path.join(folder, snapshot_id + ".blend")
+        if protect and os.path.normcase(path) == os.path.normcase(os.path.abspath(protect)):
+            continue
+        for target in (path, _snapshot_sidecar(path)):
+            with suppress(OSError):
+                os.remove(target)
+
+
+def _snapshot_settings():
+    """Where snapshots go and how many to keep, from the add-on preferences."""
+    prefs = get_blendermcp_addon_preferences()
+    root = _snapshot_root(getattr(prefs, "snapshot_directory", ""))
+    return root, max(1, getattr(prefs, "snapshot_keep", SNAPSHOT_KEEP_DEFAULT))
+
+
+def _take_snapshot(code):
+    """Save a copy of the open file as it is before `code` runs, and return the snapshot's id.
+
+    A copy save leaves bpy.data.filepath and the unsaved-changes flag alone, and
+    works for a file that was never saved.
+    """
+    root, keep = _snapshot_settings()
+    current = bpy.data.filepath
+    folder, source = _snapshot_location(root, current)
+    now = datetime.now(timezone.utc)
+    snapshot_id = _new_snapshot_id(now, set(_snapshot_ids(folder)))
+    path = os.path.join(folder, snapshot_id + ".blend")
+    os.makedirs(folder, exist_ok=True)
+    with _script_context():
+        if bpy.ops.wm.save_as_mainfile(filepath=path, copy=True) != {'FINISHED'}:
+            raise RuntimeError("Blender did not save the copy")
+    meta = {
+        "id": snapshot_id,
+        "created": now.isoformat(timespec="seconds"),
+        "source": source,
+        "script": _snapshot_script_preview(code),
+    }
+    with open(_snapshot_sidecar(path), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
+    _prune_snapshots(folder, keep, protect=current)
+    return snapshot_id
+
+#endregion
+
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -1885,6 +2034,8 @@ class BlenderMCPServer:
             "get_viewport_screenshot": self.get_viewport_screenshot,
             "pick_viewport_object": self.pick_viewport_object,
             "execute_code": self.execute_code,
+            "list_snapshots": self.list_snapshots,
+            "restore_snapshot": self.restore_snapshot,
             "describe_node_type": self.describe_node_type,
             "bpy_api_lookup": self.bpy_api_lookup,
             "drain_human_activity": self.drain_human_activity,
@@ -2017,6 +2168,8 @@ class BlenderMCPServer:
                 "get_viewport_screenshot",
                 "pick_viewport_object",
                 "execute_code",
+                "list_snapshots",
+                "restore_snapshot",
                 "describe_node_type",
                 "bpy_api_lookup",
                 "drain_human_activity",
@@ -2673,11 +2826,25 @@ class BlenderMCPServer:
             "location": list(picked.matrix_world.translation),
         }}
 
-    def execute_code(self, code):
-        """Execute arbitrary Blender Python code"""
+    def execute_code(self, code, snapshot=False):
+        """Execute arbitrary Blender Python code.
+
+        With `snapshot` set and "Snapshot Before Each Script" on in the add-on
+        preferences, the open file is copied first; if that fails the script
+        does not run, since the snapshot is the safety net the user asked for.
+        """
         # This is powerful but potentially dangerous - use with caution
         if _FACTORY_RESET_RE.search(code):
             raise Exception(FACTORY_RESET_MESSAGE)
+        snapshot_id = None
+        if snapshot and getattr(get_blendermcp_addon_preferences(), "snapshot_before_execute", False):
+            try:
+                snapshot_id = _take_snapshot(code)
+            except Exception as e:
+                raise Exception(
+                    f"The script did not run: saving a snapshot first failed ({e}). Check the snapshot "
+                    "settings in the add-on preferences, or turn off Snapshot Before Each Script."
+                )
         try:
             # Create a local namespace for execution
             namespace = {"bpy": bpy}
@@ -2688,7 +2855,10 @@ class BlenderMCPServer:
                 exec(code, namespace)
 
             captured_output = capture_buffer.getvalue()
-            return {"executed": True, "result": captured_output}
+            result = {"executed": True, "result": captured_output}
+            if snapshot_id:
+                result["snapshot"] = snapshot_id
+            return result
         except BaseException as e:
             # BaseException, not Exception: this runs inside a bpy.app.timers
             # callback, and a SystemExit (sys.exit(), exit()) escaping one
@@ -2708,6 +2878,67 @@ class BlenderMCPServer:
                     "traceback": tb,
                 })
             )
+
+    def list_snapshots(self):
+        """The open file's snapshots, newest first."""
+        folder, source = _snapshot_location(_snapshot_settings()[0], bpy.data.filepath)
+        return {"file": source, "directory": folder, "snapshots": _snapshot_entries(folder)}
+
+    def restore_snapshot(self, snapshot=None, overwrite_original=False):
+        """Load a snapshot (the newest by default) into this Blender session.
+
+        Blender ties a session's file path to the file it loaded, so the
+        snapshot file becomes the open file and the original is left alone on
+        disk. `overwrite_original` saves the restored state over the original
+        path instead, which puts the session back on it. The undo history is
+        lost, as with any file load; the socket server keeps serving.
+        """
+        folder, original = _snapshot_location(_snapshot_settings()[0], bpy.data.filepath)
+        entries = _snapshot_entries(folder)
+        if not entries:
+            raise Exception("There are no snapshots for the open file.")
+        if snapshot is None:
+            entry = entries[0]
+        else:
+            wanted = str(snapshot).removesuffix(".blend")
+            entry = next((e for e in entries if e["id"] == wanted), None)
+            if entry is None:
+                raise Exception(f"No snapshot '{snapshot}'. Available: {', '.join(e['id'] for e in entries)}")
+        original = entry["source"] or original
+        if overwrite_original and not original:
+            raise Exception(
+                "This snapshot is of a file that was never saved, so there is no original path to write "
+                "back to. Restore it without overwrite_original."
+            )
+        if bpy.ops.wm.open_mainfile(filepath=entry["path"], load_ui=False) != {'FINISHED'}:
+            raise Exception(f"Blender could not open {entry['path']}.")
+        if overwrite_original:
+            try:
+                bpy.ops.wm.save_as_mainfile(filepath=original)
+            except RuntimeError as e:
+                raise Exception(
+                    f"Restored snapshot {entry['id']}, but saving it over {original} failed ({e}). "
+                    "Blender has the snapshot file open."
+                )
+            message = f"Restored snapshot {entry['id']} and saved it over {original}, which is open again."
+        elif original:
+            message = (
+                f"Restored snapshot {entry['id']}. Blender has the snapshot file open now, not {original}, "
+                "which is untouched on disk. Use File > Save As to continue on a file of your choice, or "
+                "restore again with overwrite_original to write the state back to the original path."
+            )
+        else:
+            message = (
+                f"Restored snapshot {entry['id']}. The file it was taken from was never saved; Blender has "
+                "the snapshot file open now. Use File > Save As to keep the result."
+            )
+        return {
+            "restored": entry["id"],
+            "created": entry["created"],
+            "original_path": original,
+            "current_path": bpy.data.filepath,
+            "message": message,
+        }
 
     # ------------------------------------------------------------------
     # Documentation / introspection helpers.
@@ -7858,7 +8089,28 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         ),
         default=False,
     )
-    
+    snapshot_before_execute: BoolProperty(
+        name="Snapshot Before Each Script",
+        description=(
+            "Save a copy of the open file before every script the AI runs, so the scene can be "
+            "rolled back. Costs a file save per script, which takes a while on large files. "
+            "If the copy cannot be saved the script does not run"
+        ),
+        default=False,
+    )
+    snapshot_keep: IntProperty(
+        name="Snapshots to Keep",
+        description="How many snapshots to keep per .blend file; older ones are deleted",
+        default=SNAPSHOT_KEEP_DEFAULT,
+        min=1,
+    )
+    snapshot_directory: bpy.props.StringProperty(
+        name="Snapshot Folder",
+        description="Where snapshots are saved. Empty uses a blender_mcp_snapshots folder in the system temp directory",
+        subtype="DIR_PATH",
+        default="",
+    )
+
     def _on_telemetry_consent_changed(self, context):
         try:
             sync_edit_capture_handlers()
@@ -7981,6 +8233,14 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             warning.label(text="No authentication or encryption.")
             warning.label(text="Use a trusted LAN and a firewall.")
         connection_box.label(text="Disconnect and reconnect to apply changes.", icon='INFO')
+        layout.separator()
+
+        layout.label(text="Snapshots:", icon='FILE_BACKUP')
+        snapshot_box = layout.box()
+        snapshot_box.prop(self, "snapshot_before_execute")
+        snapshot_box.prop(self, "snapshot_keep")
+        snapshot_box.prop(self, "snapshot_directory")
+        snapshot_box.label(text="The AI can roll back to a snapshot with the snapshots tool.", icon='INFO')
         layout.separator()
 
         # Telemetry section

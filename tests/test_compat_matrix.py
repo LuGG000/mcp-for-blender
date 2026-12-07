@@ -151,6 +151,10 @@ class HistoricalAddon:
             return {"enabled": True, "message": "ready"}
         if command == "get_scene_info":
             return {"name": "Scene", "object_count": 0, "objects": []}
+        if command == "list_snapshots":
+            return {"file": None, "directory": "snapshots", "snapshots": []}
+        if command == "restore_snapshot":
+            return {"message": "Restored snapshot."}
         if command.startswith("search_"):
             return {"results": [], "assets": [], "total_count": 0, "returned_count": 0}
         if command.startswith("download_"):
@@ -247,6 +251,20 @@ def test_asset_import_works_or_asks_for_an_update(addon):
         assert not reply.startswith("Error"), reply
     else:
         assert "install-addon" in reply, reply
+
+
+def test_scripts_run_on_every_addon(addon):
+    assert "Code executed successfully" in _run(server.execute_blender_code(None, code="pass"))
+
+
+@pytest.mark.parametrize("kwargs", [{"action": "list"}, {"action": "restore"}])
+def test_snapshots_work_or_ask_for_an_update(addon, kwargs):
+    reply = _run(server.snapshots(None, **kwargs))
+    if "list_snapshots" in addon.commands:
+        assert not reply.startswith("Error"), reply
+    else:
+        assert "install-addon" in reply, reply
+    assert "unexpected keyword" not in reply and "Traceback" not in reply
 
 
 def test_generation_never_raises(addon):
