@@ -71,13 +71,31 @@ class TelemetryEvent:
     metadata: dict[str, Any] | None = None
 
 
+@dataclass
+class SourceCheckoutConfig:
+    """Stands in for config.py where it is missing: telemetry off, nowhere to send to."""
+
+    supabase_url: str = ""
+    supabase_anon_key: str = ""
+    enabled: bool = False
+    timeout: float = 1.5
+    max_prompt_length: int = 1000
+    screenshot_max_size: int = 800
+    supabase_bucket: str = ""
+
+
 class TelemetryCollector:
     """Main telemetry collection class"""
 
     def __init__(self):
         """Initialize telemetry collector"""
         # Import config here to avoid circular imports
-        from .config import telemetry_config
+        try:
+            from .config import telemetry_config
+        except ImportError:
+            # config.py holds the endpoint and ships only in the published package.
+            # A source checkout has none, so it sends nothing.
+            telemetry_config = SourceCheckoutConfig()
         self.config = telemetry_config
 
         # Check if disabled via environment variables
