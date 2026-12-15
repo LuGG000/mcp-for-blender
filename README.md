@@ -33,6 +33,21 @@ The only official repository for this is [ahujasid/mcp-for-blender](https://gith
 
 ---
 
+> **This is a fork** of [ahujasid/mcp-for-blender](https://github.com/ahujasid/mcp-for-blender), maintained by
+> [LuGG000](https://github.com/LuGG000) for the [ai-game-artist](https://github.com/LuGG000/ai-game-artist) toolkit.
+> It adds, on top of the upstream release, the `lookup_api` and `read_docs` tools ([details](#capabilities)), snapshots
+> before scripts ([details](#snapshots-before-scripts)) and a server that starts from a source checkout without
+> `config.py`, with telemetry off. The published PyPI package `mcp-for-blender` is the upstream one and does **not**
+> contain these additions; to use them, run this repository instead:
+>
+> ```bash
+> uvx --from git+https://github.com/LuGG000/mcp-for-blender mcp-for-blender install-addon
+> ```
+>
+> and register the server with `uvx --from git+https://github.com/LuGG000/mcp-for-blender mcp-for-blender` in place of
+> `uvx mcp-for-blender` in the client setup below. This fork is not kept in lockstep with upstream; for the
+> newest upstream features use the official repository.
+
 ## Quickstart
 
 > **Note:** the PyPI package `blender-mcp` is now **`mcp-for-blender`**. Existing setups
