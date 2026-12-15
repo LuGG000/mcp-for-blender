@@ -5,8 +5,14 @@ import asyncio
 from blender_mcp import server
 
 
+def _no_script_look(args):
+    raise RuntimeError("no Blender")
+
+
 def test_native_viewport_path_clamps_max_size(monkeypatch):
     seen = []
+    # Force the native fallback, so that a Blender that is open on this machine cannot answer the look.
+    monkeypatch.setattr(server, "_look_via_script", _no_script_look)
     monkeypatch.setattr(server, "_viewport_screenshot",
                         lambda ctx, max_size, user_prompt: seen.append(max_size)
                         or server.CallToolResult(content=[]))
